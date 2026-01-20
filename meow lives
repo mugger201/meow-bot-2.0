@@ -1,0 +1,185 @@
+import os
+import discord
+from discord.ext import commands, tasks
+import sqlite3
+from datetime import datetime
+import pytz
+
+# ================= CONFIG =================
+TOKEN = os.getenv("TOKEN")
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# ================= DATABASE =================
+db = sqlite3.connect("reminders.db", check_same_thread=False)
+cursor = db.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    channel_id INTEGER,
+    remind_at TEXT,
+    message TEXT
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    timezone TEXT,
+    dm INTEGER DEFAULT 0
+)
+""")
+
+db.commit()
+
+# ================= EVENTS =================
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user}")
+    check_reminders.start()
+
+# ================= COMMANDS =================
+
+@bot.command()
+async def timezone(ctx, tz: str):
+    try:
+        pytz.timezone(tz)
+    except pytz.UnknownTimeZoneError:
+        await ctx.send("❌ Invalid timezone. Example: `Australia/Sydney`")
+        return
+
+    cursor.execute(
+        "REPLACE INTO users (user_id, timezone, dm) VALUES (?, ?, COALESCE((SELECT dm FROM users WHERE user_id = ?), 0))",
+        (ctx.author.id, tz, ctx.author.id)
+    )
+    db.commit()
+
+    await ctx.send(f"✅ Timezone set to **{tz}**")
+
+@bot.command()
+async def remind(ctx, date: str, time: str, *, message: str):
+    cursor.execute(
+        "SELECT timezone FROM users WHERE user_id = ?",
+        (ctx.author.id,)
+    )
+    result = cursor.fetchone()
+
+    if not result:
+        await ctx.send("❌ Set your timezone first using `!timezone`")
+        return
+
+    tz = pytz.timezone(result[0])
+
+    try:
+        local_time = tz.localize(
+            datetime.strptime(f"{date} {time}", "%Y-%m-%d %H:%M")
+        )
+        remind_utc = local_time.astimezone(pytz.UTC)
+    except ValueError:
+        await ctx.send("❌ Format: `!remind YYYY-MM-DD HH:MM message`")
+        return
+
+    cursor.execute("""
+        INSERT INTO reminders (user_id, channel_id, remind_at, message)
+        VALUES (?, ?, ?, ?)
+    """, (
+        ctx.author.id,
+        ctx.channel.id,
+        remind_utc.isoformat(),
+        message
+    ))
+    db.commit()
+
+    await ctx.send("⏰ Reminder saved!")
+
+@bot.command(name="listreminders")
+async def list_reminders(ctx):
+    cursor.execute("""
+        SELECT id, remind_at, message
+        FROM reminders
+        WHERE user_id = ?
+        ORDER BY remind_at
+    """, (ctx.author.id,))
+
+    rows = cursor.fetchall()
+
+    if not rows:
+        await ctx.send("📭 You have no reminders.")
+        return
+
+    text = "**⏰ Your reminders:**\n"
+    for r_id, remind_at, msg in rows:
+        text += f"`{r_id}` • {remind_at} UTC — {msg}\n"
+
+    await ctx.send(text)
+
+@bot.command()
+async def cancel(ctx, reminder_id: int):
+    cursor.execute("""
+        DELETE FROM reminders
+        WHERE id = ? AND user_id = ?
+    """, (reminder_id, ctx.author.id))
+
+    if cursor.rowcount == 0:
+        await ctx.send("❌ Reminder not found.")
+    else:
+        db.commit()
+        await ctx.send("✅ Reminder cancelled.")
+
+@bot.command()
+async def dmreminders(ctx, choice: str):
+    if choice.lower() not in ("on", "off"):
+        await ctx.send("❌ Use `!dmreminders on` or `!dmreminders off`")
+        return
+
+    cursor.execute("""
+        INSERT INTO users (user_id, timezone, dm)
+        VALUES (?, COALESCE((SELECT timezone FROM users WHERE user_id = ?), 'UTC'), ?)
+        ON CONFLICT(user_id) DO UPDATE SET dm = excluded.dm
+    """, (ctx.author.id, ctx.author.id, 1 if choice == "on" else 0))
+
+    db.commit()
+
+    await ctx.send(
+        "📩 Reminders will be sent via DM."
+        if choice.lower() == "on"
+        else "💬 Reminders will be sent in the channel."
+    )
+
+# ================= REMINDER LOOP =================
+
+@tasks.loop(seconds=30)
+async def check_reminders():
+    now = datetime.utcnow().isoformat()
+
+    cursor.execute("""
+        SELECT r.id, r.user_id, r.channel_id, r.message, u.dm
+        FROM reminders r
+        LEFT JOIN users u ON r.user_id = u.user_id
+        WHERE r.remind_at <= ?
+    """, (now,))
+
+    reminders = cursor.fetchall()
+
+    for r_id, user_id, channel_id, message, dm_pref in reminders:
+        user = bot.get_user(user_id)
+
+        try:
+            if dm_pref == 1 and user:
+                await user.send(f"🔔 **Reminder:** {message}")
+            else:
+                channel = bot.get_channel(channel_id)
+                if channel:
+                    await channel.send(f"🔔 <@{user_id}> **Reminder:** {message}")
+        except:
+            pass
+
+        cursor.execute("DELETE FROM reminders WHERE id = ?", (r_id,))
+        db.commit()
+
+# ================= START =================
+bot.run(TOKEN)
